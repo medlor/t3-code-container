@@ -71,7 +71,7 @@ spec=importlib.util.spec_from_file_location('installer','/usr/local/lib/t3-sandb
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 def issue(subject):
  return subprocess.run(['t3','auth','session','issue','--subject',subject,'--ttl','20m','--token-only'],check=True,capture_output=True,text=True).stdout.strip()
-connection=m.trigger_preview(3773,issue)
+connection=m.trigger_preview(3773,issue('browser-build-client'))
 if connection:
  data=b''
  for i in range(10):

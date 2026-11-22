@@ -184,30 +184,204 @@ class BrowserAssetsTests(unittest.TestCase):
             self.installer().publish(cache, destination, t3, [t3])
         self.assertFalse(destination.exists())
 
-    def test_build_mcp_initializes_session_before_thread_scoped_tool(self):
+    def test_build_preview_uses_authenticated_rpc_with_advertised_protocol(self):
         module = self.installer()
-        self.assertTrue(hasattr(module, 'trigger_preview'), 'MCP session handshake is missing')
-        calls = []
-        def service(port, token, path, payload=None, session=None):
-            calls.append((path, payload))
-            if payload and payload['method'] == 'initialize':
-                session['Mcp-Session-Id'] = 'local-session'
-                return {'result': {'protocolVersion': '2025-03-26'}}
-            if payload and payload['method'] == 'tools/call':
-                self.assertEqual(session['Mcp-Session-Id'], 'local-session')
-                return {'error': {'message': 'This tool requires thread scope'}}
-            if path == '/ws': return {'orchestrationProtocolVersion': 2}
-            raise AssertionError('Unexpected local API request')
-        with patch.object(module, 'request', side_effect=service), patch.object(module, 'preview_socket', return_value='socket'):
-            self.assertEqual(module.trigger_preview(1234, lambda subject: 'local-token'), 'socket')
-        self.assertEqual([call[1]['method'] for call in calls if call[1]], ['initialize', 'tools/call'])
+        def service(port, token, path, **kwargs):
+            self.assertEqual((port, token, path), (1234, 'local-token', '/ws'))
+            return {'orchestrationProtocolVersion': 2}
+        def connect(port, token, protocol):
+            self.assertEqual((port, token, protocol), (1234, 'local-token', 2))
+            return 'socket'
+        with patch.object(module, 'request', side_effect=service), patch.object(module, 'preview_socket', side_effect=connect):
+            self.assertEqual(module.trigger_preview(1234, 'local-token'), 'socket')
 
-    def test_build_does_not_fallback_for_unrelated_mcp_failure(self):
+    def test_build_preview_rejects_missing_protocol(self):
         module = self.installer()
-        self.assertTrue(hasattr(module, 'trigger_preview'), 'MCP compatibility check is missing')
-        with patch.object(module, 'request', return_value={'error': {'message': 'No such method'}}):
-            with self.assertRaisesRegex(ValueError, 'initialize'):
-                module.trigger_preview(1234, lambda subject: 'local-token')
+        with patch.object(module, 'request', return_value={}):
+            with self.assertRaisesRegex(ValueError, 'integer orchestration protocol'):
+                module.trigger_preview(1234, 'local-token')
+
+    def test_provision_initializes_auth_before_server_and_waits_for_http_readiness(self):
+        module = self.installer()
+        t3 = self.root / 't3'
+        t3.write_text('''#!/usr/bin/python3
+import json, pathlib, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+args = sys.argv[1:]
+if args == ['--version']:
+    print('t3 v0.1.11')
+    sys.exit(0)
+state = pathlib.Path(args[args.index('--base-dir') + 1])
+initialized = state / 'initialized'
+if args[:3] == ['auth', 'session', 'issue']:
+    state.mkdir(parents=True, exist_ok=True)
+    if (state / 'server-started').exists():
+        print('ServerOwnsDatabaseError: schema migration blocked')
+        sys.exit(1)
+    initialized.touch()
+    print('local-token')
+    sys.exit(0)
+if not initialized.exists():
+    sys.exit(1)
+(state / 'server-started').touch()
+class Handler(BaseHTTPRequestHandler):
+    calls = 0
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path != '/ws' or self.headers.get('Authorization') != 'Bearer local-token':
+            self.send_response(401)
+            self.end_headers()
+            return
+        Handler.calls += 1
+        if Handler.calls < 3:
+            self.send_response(503)
+            self.send_header('Retry-After', '0')
+            self.end_headers()
+            return
+        browser = state / 'tools/chrome-headless-shell/linux64/157.0.8103.78/chrome-headless-shell'
+        browser.parent.mkdir(parents=True, exist_ok=True)
+        browser.write_text('#!/bin/sh\\necho "Google Chrome for Testing 157.0.8103.78"\\n')
+        browser.chmod(0o755)
+        self.send_response(426)
+        self.end_headers()
+        self.wfile.write(json.dumps({'orchestrationProtocolVersion': 2}).encode())
+HTTPServer(('127.0.0.1', int(args[args.index('--port') + 1])), Handler).serve_forever()
+''')
+        t3.chmod(0o755)
+        destination = self.root / 'browser-output'
+        with patch.object(module, 'preview_socket', return_value=None):
+            module.provision(t3, destination)
+        manifest = json.loads((destination / 'manifest.json').read_text())
+        self.assertEqual(manifest['browser_version'], '157.0.8103.78')
+        self.assertEqual(manifest['t3_version'], 't3 v0.1.11')
+
+    def test_build_preview_does_not_retry_authentication_errors(self):
+        import io
+        import urllib.error
+        module = self.installer()
+        error = urllib.error.HTTPError('http://127.0.0.1/ws', 401, 'Unauthorized', {}, io.BytesIO())
+        with patch.object(module, 'request', side_effect=error), patch.object(module.time, 'sleep', side_effect=AssertionError('unexpected retry')):
+            with self.assertRaises(urllib.error.HTTPError):
+                module.trigger_preview(1234, 'local-token')
+        error.close()
+
+    def test_build_preview_stops_waiting_when_server_exits(self):
+        module = self.installer()
+        from types import SimpleNamespace
+        with patch.object(module, 'request', side_effect=AssertionError('server already exited')):
+            with self.assertRaisesRegex(ValueError, 'exited.*7'):
+                module.trigger_preview(1234, 'local-token', process=SimpleNamespace(poll=lambda: 7))
+
+    def test_build_preview_limits_readiness_wait(self):
+        import io
+        import urllib.error
+        module = self.installer()
+        error = urllib.error.HTTPError('http://127.0.0.1/ws', 503, 'Starting', {'Retry-After': '1000'}, io.BytesIO())
+        with patch.object(module, 'request', side_effect=error), patch.object(module.time, 'monotonic', side_effect=[0, 0, 59, 60]), patch.object(module.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(ValueError, 'did not become ready'):
+                module.trigger_preview(1234, 'local-token')
+        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), 1)
+        error.close()
+
+    def test_protocol_discovery_reads_upgrade_required_response(self):
+        import io
+        import urllib.error
+        module = self.installer()
+        error = urllib.error.HTTPError('http://127.0.0.1:1234/ws', 426, 'Upgrade Required', {},
+            io.BytesIO(b'{"code":"orchestration_protocol_incompatible","orchestrationProtocolVersion":2}'))
+        with patch.object(module.urllib.request.OpenerDirector, 'open', side_effect=error):
+            self.assertEqual(module.request(1234, 'local-token', '/ws')['orchestrationProtocolVersion'], 2)
+
+    def test_protocol_discovery_preserves_authentication_failure(self):
+        import io
+        import urllib.error
+        module = self.installer()
+        error = urllib.error.HTTPError('http://127.0.0.1:1234/ws', 401, 'Unauthorized', {}, io.BytesIO(b'{}'))
+        with patch.object(module.urllib.request.OpenerDirector, 'open', side_effect=error):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                module.request(1234, 'local-token', '/ws')
+        self.assertEqual(raised.exception.code, 401)
+        error.close()
+
+    def test_session_issuance_reports_exit_status_without_disclosing_output(self):
+        module = self.installer()
+        t3 = self.root / 't3'
+        t3.write_text('#!/bin/sh\necho secret-token\necho secret-diagnostic >&2\nexit 7\n')
+        t3.chmod(0o755)
+        self.assertTrue(hasattr(module, 'issue_session'), 'session failure diagnostics are missing')
+        with self.assertRaisesRegex(ValueError, 'exit status 7') as raised:
+            module.issue_session(t3, self.root / 'state', dict(os.environ), 'browser-build-client')
+        self.assertNotIn('secret', str(raised.exception))
+        self.assertNotIn('lacks', str(raised.exception))
+
+    def test_session_failure_includes_sanitized_stdout_and_stderr(self):
+        module = self.installer()
+        t3 = self.root / 't3'
+        t3.write_text('''#!/usr/bin/python3
+import sys
+print('SqlError: SQLITE_BUSY: database is locked')
+print('secret-token')
+print('ServerOwnsDatabaseError: server still owns database', file=sys.stderr)
+print('Authorization: Bearer short-credential', file=sys.stderr)
+print('access_token="json-credential" refresh_token=refresh-credential', file=sys.stderr)
+print('opaque credential: ' + 'a' * 48, file=sys.stderr)
+print('[error] Cookie: first=cookie-one; second=cookie-two', file=sys.stderr)
+print('[error] Authorization: Basic dXNlcjpwYXNz', file=sys.stderr)
+print('request failed at https://user:secret-pass@example.test/', file=sys.stderr)
+sys.exit(1)
+''')
+        t3.chmod(0o755)
+        with self.assertRaises(ValueError) as raised:
+            module.issue_session(t3, self.root / 'state', dict(os.environ), 'browser-build-client')
+        diagnostic = str(raised.exception)
+        self.assertIn('stdout:', diagnostic)
+        self.assertIn('stderr:', diagnostic)
+        self.assertIn('SQLITE_BUSY: database is locked', diagnostic)
+        self.assertIn('ServerOwnsDatabaseError', diagnostic)
+        for secret in ('secret-token', 'short-credential', 'json-credential', 'refresh-credential', 'cookie-one', 'cookie-two', 'dXNlcjpwYXNz', 'secret-pass', 'a' * 48):
+            self.assertNotIn(secret, diagnostic)
+
+    def test_session_failure_diagnostics_strip_terminal_controls_and_limit_output(self):
+        module = self.installer()
+        t3 = self.root / 't3'
+        t3.write_text('''#!/usr/bin/python3
+import sys
+print('\\x1b[31mSqlError: database is locked\\x1b[0m')
+print('diagnostic line ' * 2000, file=sys.stderr)
+sys.exit(1)
+''')
+        t3.chmod(0o755)
+        with self.assertRaises(ValueError) as raised:
+            module.issue_session(t3, self.root / 'state', dict(os.environ), 'browser-build-client')
+        diagnostic = str(raised.exception)
+        self.assertIn('SqlError: database is locked', diagnostic)
+        self.assertNotIn('\x1b', diagnostic)
+        self.assertIn('[truncated]', diagnostic)
+        self.assertLess(len(diagnostic), 9000)
+
+    def test_session_issuance_requires_nonempty_token(self):
+        module = self.installer()
+        t3 = self.root / 't3'
+        t3.write_text('#!/bin/sh\nexit 0\n')
+        t3.chmod(0o755)
+        self.assertTrue(hasattr(module, 'issue_session'), 'session output validation is missing')
+        with self.assertRaisesRegex(ValueError, 'empty token'):
+            module.issue_session(t3, self.root / 'state', dict(os.environ), 'browser-build-client')
+
+    def test_session_issuance_uses_selected_disposable_state(self):
+        module = self.installer()
+        t3 = self.root / 't3'
+        t3.write_text('''#!/usr/bin/python3
+import os,sys
+assert sys.argv[1:] == ['auth', 'session', 'issue', '--base-dir', os.environ['STATE'],
+                       '--subject', 'browser-build-client', '--ttl', '20m', '--token-only']
+print('local-token')
+''')
+        t3.chmod(0o755)
+        state = self.root / 'state'
+        self.assertTrue(hasattr(module, 'issue_session'), 'session issuance helper is missing')
+        self.assertEqual(module.issue_session(t3, state, dict(os.environ, STATE=str(state)),
+                                             'browser-build-client'), 'local-token')
 
     def test_new_npm_launcher_materializes_native_runtime_for_empty_offline_home(self):
         module = self.installer()

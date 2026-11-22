@@ -124,26 +124,19 @@ def publish(cache, destination, t3, binaries):
     print(f"Provisioned {manifest['t3_version']} browser {platform}/{browser_version} ({len(assets)} verified files)")
 
 
-def request(port, token, path, payload=None, session=None):
-    headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
-               'Accept': 'application/json, text/event-stream'}
-    headers.update(session or {})
-    req = urllib.request.Request(f'http://127.0.0.1:{port}{path}',
-        data=json.dumps(payload).encode() if payload else None, headers=headers)
+def request(port, token, path, *, timeout=60):
+    headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+    req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers=headers)
     # Explicitly bypass inherited build proxies for the disposable local server.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        response = opener.open(req, timeout=60)
+        response = opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as error:
+        # /ws advertises its protocol in an HTTP 426 response to a plain GET.
+        if error.code != 426:
+            raise
         response = error
     with response:
-        if session is not None and response.headers.get('Mcp-Session-Id'):
-            session['Mcp-Session-Id'] = response.headers['Mcp-Session-Id']
-        if 'text/event-stream' in response.headers.get('Content-Type', ''):
-            for line in response:
-                if line.startswith(b'data:'):
-                    return json.loads(line[5:])
-            raise CompatibilityError('Installed T3 MCP returned no tool response')
         return json.load(response)
 
 
@@ -176,27 +169,62 @@ def preview_socket(port, token, protocol):
     return connection
 
 
-def trigger_preview(port, issue):
-    token = issue('mcp-client')
-    session = {}
-    initialized = request(port, token, '/mcp', {'jsonrpc': '2.0', 'id': 0,
-        'method': 'initialize', 'params': {'protocolVersion': '2025-06-18', 'capabilities': {},
-        'clientInfo': {'name': 't3-browser-build', 'version': '1'}}}, session=session)
-    if 'result' not in initialized or not session.get('Mcp-Session-Id'):
-        raise CompatibilityError('Installed T3 MCP initialize/session interface is incompatible')
-    result = request(port, token, '/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-        'params': {'name': 'html_preview', 'arguments': {'html': '<!doctype html><p>build</p>'}}},
-        session=session)
-    failed = 'error' in result or result.get('result', {}).get('isError', False)
-    description = json.dumps(result).lower()
-    if failed and ('outside a thread' in description or 'requires thread scope' in description):
-        print('T3 MCP requires thread scope; using authenticated local preview.open')
-        token = issue('browser-build-client')
-        protocol = request(port, token, '/ws').get('orchestrationProtocolVersion')
-        return preview_socket(port, token, protocol)
-    if failed and 'installing' not in description:
-        raise CompatibilityError('Installed T3 MCP rejected html_preview (not a thread-scope response)')
-    return None
+def trigger_preview(port, token, *, process=None):
+    # T3 binds its port before the API is serving, returning 503 meanwhile.
+    deadline = time.monotonic() + 60
+    while True:
+        if process is not None and (status := process.poll()) is not None:
+            raise CompatibilityError(f'Installed T3 local build server exited with status {status} before readiness')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CompatibilityError('Installed T3 local build server did not become ready within 60 seconds')
+        delay = .2
+        try:
+            protocol = request(port, token, '/ws', timeout=min(5, remaining)).get('orchestrationProtocolVersion')
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 503:
+                raise
+            retry_after = error.headers.get('Retry-After', '1')
+            delay = min(5, int(retry_after)) if retry_after.isdecimal() else 1
+            error.close()
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            pass
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+    return preview_socket(port, token, protocol)
+
+
+def auth_diagnostic(output):
+    """Keep error context, removing credential fields and token-like output."""
+    output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output)
+    output = ''.join(char for char in output if char.isprintable() or char in '\n\t')
+    output = re.sub(r'(?im)(\b(?:authorization|(?:set-)?cookie)\s*:\s*).*$',
+                    r'\1[redacted]', output)
+    output = re.sub(r'(?i)\bBearer\s+[^\s,;"\']+', 'Bearer [redacted]', output)
+    output = re.sub(
+        r'''(?ix)(["']?\b[\w-]*(?:token|secret|password|cookie|authorization)["']?\s*[:=]\s*)
+            (?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)''',
+        r'\1[redacted]', output)
+    output = re.sub(r'(?i)(https?://)[^\s/@]+:[^\s/@]+@', r'\1[redacted]@', output)
+    output = re.sub(r'(?m)^\s*[A-Za-z0-9._~+/-]+={0,2}\s*$', '[redacted token-like line]', output)
+    output = re.sub(r'[A-Za-z0-9_~+/=-]{32,}', '[redacted opaque value]', output)
+    if len(output) > 4000:
+        output = output[:4000] + '\n[truncated]'
+    return output.strip() or '(empty)'
+
+
+def issue_session(t3, state, env, subject):
+    result = subprocess.run([str(t3), 'auth', 'session', 'issue', '--base-dir', str(state),
+        '--subject', subject, '--ttl', '20m', '--token-only'], env=env, capture_output=True,
+        text=True, timeout=30)
+    if result.returncode:
+        raise CompatibilityError(f'T3 auth session issue failed with exit status {result.returncode}\n'
+                                 f'stdout: {auth_diagnostic(result.stdout)}\n'
+                                 f'stderr: {auth_diagnostic(result.stderr)}')
+    token = result.stdout.strip()
+    if not token:
+        raise CompatibilityError('T3 auth session issue succeeded but returned an empty token')
+    return token
 
 
 def provision(t3, destination):
@@ -208,13 +236,8 @@ def provision(t3, destination):
                    XDG_CACHE_HOME=str(base / 'cache'), XDG_DATA_HOME=str(base / 'data'))
         Path(env['HOME']).mkdir()
         state = base / 't3'
-        def issue(subject):
-            result = subprocess.run([str(t3), 'auth', 'session', 'issue', '--base-dir', str(state),
-                '--subject', subject, '--ttl', '20m', '--token-only'], env=env, capture_output=True,
-                text=True, timeout=30)
-            if result.returncode or not result.stdout.strip():
-                raise CompatibilityError('Installed T3 lacks auth session issue --base-dir --token-only')
-            return result.stdout.strip()
+        # This initializes/migrates the disposable database before serve owns it.
+        token = issue_session(t3, state, env, 'browser-build-client')
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
@@ -223,16 +246,7 @@ def provision(t3, destination):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         connection = None
         try:
-            deadline = time.monotonic() + 60
-            while True:
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=1):
-                        break
-                except OSError:
-                    if process.poll() is not None or time.monotonic() >= deadline:
-                        raise CompatibilityError('Installed T3 local build server did not become ready')
-                    time.sleep(.2)
-            connection = trigger_preview(port, issue)
+            connection = trigger_preview(port, token, process=process)
             cache = state / 'tools/chrome-headless-shell'
             deadline = time.monotonic() + 900
             while not list(cache.glob('*/*/chrome-headless-shell')):
@@ -273,7 +287,7 @@ def main():
     try:
         provision(args.t3, args.destination)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        # Never include auth command output, server logs, or credential headers.
+        # Auth failure output is sanitized; never include raw logs or credentials.
         print(f'T3 browser provisioning failed: {error}', file=sys.stderr)
         return 1
     return 0
