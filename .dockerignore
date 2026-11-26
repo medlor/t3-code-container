@@ -12,3 +12,5 @@
 !proxy/
 !proxy/Dockerfile
 !proxy/runtime.py
+!config/
+!config/hosts

@@ -249,7 +249,8 @@ class Launcher:
                     'uid': str(self.host.uid), 'gid': str(self.host.gid), 'user': self.host.user}.items()):
                 raise ValueError('Image was built for another user. Run make build as the current user.')
             self._create_t3(profile, paths, identity, image,
-                network_args=['--network=slirp4netns:allow_host_loopback=false'],
+                network_args=['--network=slirp4netns:allow_host_loopback=false',
+                    '--add-host', 'ingest.t3.codes:0.0.0.0', '--add-host', 'ingest.t3.codes:::'],
                 publish_args=['--publish', f'{self._bind(profile)}:{profile.server.port}:3773'])
         self._wait_ready(identity)
         print('T3 endpoint: ' + self._endpoint(profile) + ' (ready)')

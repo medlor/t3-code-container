@@ -78,7 +78,12 @@ LABEL io.t3-sandbox.uid="${HOST_UID}" io.t3-sandbox.gid="${HOST_GID}" \
 ENV HOME=/home/${HOST_USER} \
     PATH=/home/${HOST_USER}/.local/bin:/home/${HOST_USER}/.npm-global/bin:${PATH} \
     NPM_CONFIG_PREFIX=/home/${HOST_USER}/.npm-global \
-    DISABLE_AUTOUPDATER=1
+    DISABLE_AUTOUPDATER=1 \
+    T3CODE_TELEMETRY_ENABLED=false \
+    T3CODE_OTEL_SDK_DISABLED=true \
+    DO_NOT_TRACK=true
+# Hosts file for restricted mode (--no-hosts); default mode uses --add-host.
+COPY --chmod=644 config/hosts /etc/hosts
 COPY --chmod=755 scripts/entrypoint.sh /usr/local/bin/sandbox-entrypoint
 USER ${HOST_UID}:${HOST_GID}
 WORKDIR /workspace
