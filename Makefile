@@ -10,7 +10,7 @@ override CMD := $(value CMD)
 override FOLLOW := $(value FOLLOW)
 override TAIL := $(value TAIL)
 export PROFILE PROFILE_DIR CMD FOLLOW TAIL
-.PHONY: help init doctor build rebuild start stop restart recreate remove status logs proxy-restart firewall-logs shell exec pair smoke config
+.PHONY: help init doctor build rebuild start stop restart recreate remove status logs proxy-restart firewall-logs shell exec pair smoke config rebuild-all
 
 help:
 	@echo 'make init       Set up local Python environment and YAML profile (PROFILE=default)'
@@ -22,6 +22,7 @@ help:
 	@echo 'make restart    Stop and start the existing container'
 	@echo 'make rebuild    Pull bases and rebuild without cache using latest T3'
 	@echo 'make recreate   Replace container using current image; retain home/project'
+	@echo 'make rebuild-all  Rebuild and recreate every profile in PROFILE_DIR'
 	@echo 'make remove     Remove container; retain home/project'
 	@echo 'make shell      Open an interactive bash session'
 	@echo 'make exec CMD="codex login --device-auth"'
@@ -44,6 +45,9 @@ init: python-env
 
 init doctor build rebuild start stop restart recreate remove status logs proxy-restart firewall-logs shell exec pair smoke config:
 	@bash scripts/sandbox.sh $@
+
+rebuild-all:
+	@bash scripts/rebuild-all.sh
 
 # Unit discovery deliberately excludes the opt-in integration directory.
 .PHONY: test test-integration
